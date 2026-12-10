@@ -3,6 +3,8 @@
 // and converted to $1..$n here.
 const toDollar = (sql) => { let n = 0; return sql.replace(/\?/g, () => `$${++n}`); };
 const bind = (params = []) => params.map((p) => (p === undefined ? null : typeof p === 'boolean' ? Number(p) : p));
+// Database-local advisory lock reserved for Healthcare InSilico migrations.
+const MIGRATION_LOCK = [0x48495349, 1];
 
 function executor(client) {
   const self = {
@@ -14,6 +16,18 @@ function executor(client) {
     transaction: (fn) => fn(self),
   };
   return self;
+}
+
+async function transaction(client, fn) {
+  await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+  try {
+    const result = await fn(executor(client));
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* connection lost */ }
+    throw err;
+  }
 }
 
 export class PostgresAdapter {
@@ -32,18 +46,40 @@ export class PostgresAdapter {
     adapter.transaction = async (fn) => {
       const client = await adapter.pool.connect();
       try {
-        await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
-        const result = await fn(executor(client));
-        await client.query('COMMIT');
-        return result;
-      } catch (err) {
-        try { await client.query('ROLLBACK'); } catch { /* connection lost */ }
-        throw err;
+        return await transaction(client, fn);
       } finally {
         client.release();
       }
     };
     return adapter;
+  }
+
+  async withMigrationLock(fn) {
+    const client = await this.pool.connect();
+    let locked = false;
+    let unlockError;
+    try {
+      // Start each migration transaction after acquiring the lock so it takes a
+      // fresh snapshot after the preceding worker commits.
+      await client.query('SELECT pg_advisory_lock($1, $2)', MIGRATION_LOCK);
+      locked = true;
+      return await fn({
+        ...executor(client),
+        transaction: (callback) => transaction(client, callback),
+      });
+    } finally {
+      if (locked) {
+        try {
+          const { rows } = await client.query('SELECT pg_advisory_unlock($1, $2) AS unlocked', MIGRATION_LOCK);
+          if (rows[0]?.unlocked !== true) {
+            unlockError = new Error('PostgreSQL did not confirm migration lock release');
+          }
+        } catch (err) {
+          unlockError = err;
+        }
+      }
+      client.release(unlockError || !locked);
+    }
   }
 
   backup() {

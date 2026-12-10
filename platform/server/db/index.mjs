@@ -53,6 +53,13 @@ export async function openAdapter(config = dbConfig()) {
 }
 
 export async function migrate(adapter, { dir = path.join(REPO_ROOT, 'migrations') } = {}) {
+  if (adapter.dialect === 'postgres') {
+    return adapter.withMigrationLock((session) => applyMigrations(session, dir));
+  }
+  return applyMigrations(adapter, dir);
+}
+
+async function applyMigrations(adapter, dir) {
   await adapter.exec(
     'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)',
   );
